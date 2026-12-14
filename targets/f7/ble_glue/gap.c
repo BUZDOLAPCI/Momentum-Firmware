@@ -1,4 +1,5 @@
 #include "gap.h"
+#include "gap_central_private.h"
 
 #include "app_common.h"
 #include <core/mutex.h>
@@ -8,6 +9,7 @@
 #include <furi_hal.h>
 #include <furi.h>
 #include <stdint.h>
+#include <stdatomic.h>
 
 #define TAG "BleGap"
 
@@ -52,9 +54,40 @@ typedef enum {
 } GapCommand;
 
 static Gap* gap = NULL;
+static _Atomic uint32_t gap_ready_generation = 0;
+static uint32_t gap_generation = 0;
+
+uint32_t gap_central_generation(void) {
+    return atomic_load(&gap_ready_generation);
+}
+
+__attribute__((weak)) bool flipper_ir_central_on_event(void* packet) {
+    UNUSED(packet);
+    return false;
+}
 
 static void gap_advertise_start(GapState new_state);
 static int32_t gap_app(void* context);
+
+uint8_t gap_central_prepare_peer(const uint8_t address[6]) {
+    furi_check(gap);
+    Identity_Entry_t identity = {.Peer_Identity_Address_Type = 0};
+    memcpy(identity.Peer_Identity_Address, address, sizeof(identity.Peer_Identity_Address));
+
+    furi_check(furi_mutex_acquire(gap->state_mutex, FuriWaitForever) == FuriStatusOk);
+    const GapState previous = gap->state;
+    const bool advertising = previous == GapStateAdvFast || previous == GapStateAdvLowPower;
+    tBleStatus status = advertising ? aci_gap_set_non_discoverable() : BLE_STATUS_SUCCESS;
+    if(status == BLE_STATUS_SUCCESS) {
+        status = aci_gap_add_devices_to_resolving_list(1, &identity, 0);
+        if(advertising) {
+            gap->state = GapStateIdle;
+            gap_advertise_start(previous);
+        }
+    }
+    furi_check(furi_mutex_release(gap->state_mutex) == FuriStatusOk);
+    return status;
+}
 
 static void gap_verify_connection_parameters(Gap* gap) {
     furi_check(gap);
@@ -121,6 +154,10 @@ BleEventFlowStatus ble_event_app_notification(void* pckt) {
     uint8_t rx_phy;
     tBleStatus ret = BLE_STATUS_INVALID_PARAMS;
 
+    if(flipper_ir_central_on_event(pckt)) {
+        return BleEventFlowEnable;
+    }
+
     event_pckt = (hci_event_pckt*)((hci_uart_pckt*)pckt)->data;
 
     furi_check(gap);
@@ -130,12 +167,13 @@ BleEventFlowStatus ble_event_app_notification(void* pckt) {
     case HCI_DISCONNECTION_COMPLETE_EVT_CODE: {
         hci_disconnection_complete_event_rp0* disconnection_complete_event =
             (hci_disconnection_complete_event_rp0*)event_pckt->data;
-        if(disconnection_complete_event->Connection_Handle == gap->service.connection_handle) {
-            gap->service.connection_handle = 0;
-            gap->state = GapStateIdle;
-            FURI_LOG_I(
-                TAG, "Disconnect from client. Reason: %02X", disconnection_complete_event->Reason);
+        if(disconnection_complete_event->Connection_Handle != gap->service.connection_handle) {
+            break;
         }
+        gap->service.connection_handle = 0xFFFF;
+        gap->state = GapStateIdle;
+        FURI_LOG_I(
+            TAG, "Disconnect from client. Reason: %02X", disconnection_complete_event->Reason);
         gap->is_secure = false;
         gap->negotiation_round = 0;
         // Enterprise sleep
@@ -154,6 +192,9 @@ BleEventFlowStatus ble_event_app_notification(void* pckt) {
         case HCI_LE_CONNECTION_UPDATE_COMPLETE_SUBEVT_CODE: {
             hci_le_connection_update_complete_event_rp0* event =
                 (hci_le_connection_update_complete_event_rp0*)meta_evt->data;
+            if(event->Connection_Handle != gap->service.connection_handle) {
+                break;
+            }
             gap->connection_params.conn_interval = event->Conn_Interval;
             gap->connection_params.slave_latency = event->Conn_Latency;
             gap->connection_params.supervisor_timeout = event->Supervision_Timeout;
@@ -164,6 +205,9 @@ BleEventFlowStatus ble_event_app_notification(void* pckt) {
 
         case HCI_LE_PHY_UPDATE_COMPLETE_SUBEVT_CODE:
             evt_le_phy_update_complete = (hci_le_phy_update_complete_event_rp0*)meta_evt->data;
+            if(evt_le_phy_update_complete->Connection_Handle != gap->service.connection_handle) {
+                break;
+            }
             if(evt_le_phy_update_complete->Status) {
                 FURI_LOG_E(
                     TAG, "Update PHY failed, status %d", evt_le_phy_update_complete->Status);
@@ -178,12 +222,24 @@ BleEventFlowStatus ble_event_app_notification(void* pckt) {
             }
             break;
 
-        case HCI_LE_CONNECTION_COMPLETE_SUBEVT_CODE: {
+        case HCI_LE_CONNECTION_COMPLETE_SUBEVT_CODE:
+        case HCI_LE_ENHANCED_CONNECTION_COMPLETE_SUBEVT_CODE: {
             hci_le_connection_complete_event_rp0* event =
                 (hci_le_connection_complete_event_rp0*)meta_evt->data;
-            gap->connection_params.conn_interval = event->Conn_Interval;
-            gap->connection_params.slave_latency = event->Conn_Latency;
-            gap->connection_params.supervisor_timeout = event->Supervision_Timeout;
+            if(event->Status || event->Role != 1) {
+                break;
+            }
+            if(meta_evt->subevent == HCI_LE_ENHANCED_CONNECTION_COMPLETE_SUBEVT_CODE) {
+                const hci_le_enhanced_connection_complete_event_rp0* enhanced =
+                    (const hci_le_enhanced_connection_complete_event_rp0*)meta_evt->data;
+                gap->connection_params.conn_interval = enhanced->Conn_Interval;
+                gap->connection_params.slave_latency = enhanced->Conn_Latency;
+                gap->connection_params.supervisor_timeout = enhanced->Supervision_Timeout;
+            } else {
+                gap->connection_params.conn_interval = event->Conn_Interval;
+                gap->connection_params.slave_latency = event->Conn_Latency;
+                gap->connection_params.supervisor_timeout = event->Supervision_Timeout;
+            }
 
             // Stop advertising as connection completed
             furi_timer_stop(gap->advertise_timer);
@@ -356,9 +412,10 @@ static void gap_init_svc(Gap* gap, const GapRootSecurityKeys* root_keys) {
     // Initialize GAP interface
     // Skip fist symbol AD_TYPE_COMPLETE_LOCAL_NAME
     char* name = gap->service.adv_name + 1;
+    const bool full = furi_hal_bt_get_radio_stack() == FuriHalBtStackFull;
     aci_gap_init(
-        GAP_PERIPHERAL_ROLE,
-        0,
+        full ? GAP_PERIPHERAL_ROLE | GAP_OBSERVER_ROLE | GAP_CENTRAL_ROLE : GAP_PERIPHERAL_ROLE,
+        full ? 0x02 : 0,
         strlen(name),
         &gap->service.gap_svc_handle,
         &gap->service.dev_name_char_handle,
@@ -457,7 +514,7 @@ static void gap_advertise_start(GapState new_state) {
         ADV_IND,
         min_interval,
         max_interval,
-        CFG_IDENTITY_ADDRESS,
+        gap_central_generation() ? 0x02 : CFG_IDENTITY_ADDRESS,
         0,
         strlen(gap->service.adv_name),
         (uint8_t*)gap->service.adv_name,
@@ -590,6 +647,10 @@ bool gap_init(
     gap->on_event_cb = on_event_cb;
     gap->context = context;
 
+    if(furi_hal_bt_get_radio_stack() == FuriHalBtStackFull) {
+        atomic_store(&gap_ready_generation, ++gap_generation);
+    }
+
     return true;
 }
 
@@ -606,6 +667,7 @@ GapState gap_get_state(void) {
 }
 
 void gap_thread_stop(void) {
+    atomic_store(&gap_ready_generation, 0);
     if(gap) {
         furi_check(furi_mutex_acquire(gap->state_mutex, FuriWaitForever) == FuriStatusOk);
         gap->enable_adv = false;

@@ -94,8 +94,15 @@ bool ble_app_init(void) {
             break;
         }
 
-        // Start ble stack on 2nd core
-        if((status = SHCI_C2_BLE_Init((SHCI_C2_Ble_Init_Cmd_Packet_t*)&ble_init_cmd_packet))) {
+        // The WB55 Full Basic Features image supports legacy advertising.
+        // Keep the original initialization parameters for other radio images.
+        SHCI_C2_Ble_Init_Cmd_Packet_t init = ble_init_cmd_packet;
+        if(furi_hal_bt_get_radio_stack() == FuriHalBtStackFull) {
+            init.Param.Options &=
+                ~(SHCI_C2_BLE_INIT_OPTIONS_EXT_ADV | SHCI_C2_BLE_INIT_OPTIONS_CS_ALGO2);
+            init.Param.max_coc_initiator_nbr = 0;
+        }
+        if((status = SHCI_C2_BLE_Init(&init))) {
             FURI_LOG_E(TAG, "Failed to start ble stack: %d", status);
             break;
         }

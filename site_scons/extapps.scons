@@ -17,6 +17,12 @@ appenv = ENV["APPENV"] = ENV.Clone(
 )
 
 appenv.Replace(
+    CPPDEFINES=[
+        define for define in appenv["CPPDEFINES"] if define != "FURI_TRIM_VERBOSE_LOGS"
+    ],
+    CCFLAGS=[
+        flag for flag in appenv["CCFLAGS"] if flag not in ("-flto=auto", "-ffat-lto-objects")
+    ],
     LINKER_SCRIPT_PATH=appenv["APP_LINKER_SCRIPT_PATH"],
 )
 

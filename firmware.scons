@@ -86,6 +86,18 @@ env = ENV.Clone(
 env.PreConfigureFwEnvionment()
 
 if env["IS_BASE_FIRMWARE"]:
+    for options in env["FW_LIB_OPTS"].values():
+        options["CCFLAGS"] = [
+            "-Oz" if flag == "-Os" else flag for flag in options["CCFLAGS"]
+        ]
+    env.Append(
+        CCFLAGS=["-flto=auto", "-ffat-lto-objects"],
+        CPPDEFINES=["FURI_TRIM_VERBOSE_LOGS"],
+    )
+    # Keep Furi's inline crash assembly out of the GCC LTO partitions.
+    env["FW_LIB_OPTS"]["furi"]["CCFLAGS"].append("-fno-lto")
+
+if env["IS_BASE_FIRMWARE"]:
     env.Append(
         FIRMWARE_BUILD_CFG="firmware",
         RAM_EXEC=False,
@@ -206,6 +218,11 @@ if advanced_faps := list(
         "An Application that is using fap-specific features cannot be built into base firmware."
         f" Offending app(s): {', '.join(app.appid for app in advanced_faps)}"
     )
+
+if env["IS_BASE_FIRMWARE"]:
+    fwenv.Append(CCFLAGS=["-Oz"], LINKFLAGS=["-Oz", "-flto=auto", "-ffunction-sections"])
+    # The generated startup declarations use the legacy callback ABI.
+    apps_c = fwenv.Object(apps_c, CCFLAGS=[*fwenv["CCFLAGS"], "-fno-lto"])
 
 sources = [apps_c]
 # Gather sources only from app folders in current configuration

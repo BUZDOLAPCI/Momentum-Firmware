@@ -1,0 +1,9 @@
+App(
+    appid="ir_bridge",
+    name="IrBridge",
+    apptype=FlipperAppType.SERVICE,
+    entry_point="ir_bridge_srv",
+    requires=["bt", "storage", "loader"],
+    stack_size=4096,
+    order=160,
+)
