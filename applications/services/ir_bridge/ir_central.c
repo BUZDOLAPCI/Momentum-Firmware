@@ -25,6 +25,7 @@ typedef enum {
     IrBleScanning,
     IrBleConnecting,
     IrBleSecuring,
+    IrBleSavingBond,
     IrBleExchangeMtu,
     IrBleDiscoverService,
     IrBleDiscoverChars,
@@ -82,6 +83,7 @@ struct IrCentral {
     IrBleState state;
     uint32_t generation;
     bool privacy_ready;
+    bool first_bond;
     uint32_t deadline;
     const char* failure;
     IrBleState failure_state;
@@ -115,6 +117,7 @@ static void ir_ble_reset(IrCentral* central) {
     atomic_store(&central->scanning, false);
     atomic_store(&central->event_link, IR_BLE_NO_LINK);
     central->link = IR_BLE_NO_LINK;
+    central->first_bond = false;
     central->mtu = 23;
     central->service_start = 0;
     central->service_end = 0;
@@ -322,6 +325,11 @@ static void ir_ble_fail(IrCentral* central, const char* reason, uint8_t status) 
 }
 
 static void ir_ble_start_scan(IrCentral* central) {
+    const tBleStatus restore = gap_central_pairing(false);
+    if(restore) {
+        ir_ble_fail(central, "Restore peripheral authentication", restore);
+        return;
+    }
     if(!central->privacy_ready && !aci_gap_is_device_bonded(0, central->identity)) {
         const tBleStatus status = gap_central_prepare_peer(central->identity);
         if(status) {
@@ -354,6 +362,16 @@ static void ir_ble_connect(IrCentral* central, const uint8_t* address) {
     }
 
     atomic_store(&central->scanning, false);
+    // Only the provisioned Bar can trigger the temporary no-input pairing
+    // policy. Subsequent links use the saved key under normal GAP settings.
+    central->first_bond = aci_gap_is_device_bonded(0, central->identity) != BLE_STATUS_SUCCESS;
+    if(central->first_bond) {
+        const tBleStatus reserve = gap_central_pairing(true);
+        if(reserve) {
+            ir_ble_fail(central, "Reserve radio for pairing", reserve);
+            return;
+        }
+    }
     // ACI takes the public identity (type 0), even for a resolved RPA.
     const tBleStatus status = aci_gap_create_connection(
         IR_BLE_SCAN_INTERVAL,
@@ -552,6 +570,10 @@ static void ir_ble_event(IrCentral* central, const IrBleEvent* event) {
                 central->pairing_reason = data[3];
                 FURI_LOG_W(TAG, "Pairing reason 0x%02x", data[3]);
                 ir_ble_fail(central, "Pairing failed", data[2]);
+            } else if(central->first_bond) {
+                // Both controllers need time to persist keys. Reconnect once
+                // under normal authentication before accepting any IR work.
+                ir_ble_enter(central, IrBleSavingBond, 1800);
             } else {
                 ir_ble_exchange_mtu(central);
             }
@@ -559,7 +581,7 @@ static void ir_ble_event(IrCentral* central, const IrBleEvent* event) {
         break;
     case IrBleEncryption:
         // Existing bonds can be encrypted without another pairing-complete event.
-        if(data[0] && central->state == IrBleSecuring &&
+        if(data[0] && !central->first_bond && central->state == IrBleSecuring &&
            !aci_gap_is_device_bonded(0, central->identity)) {
             ir_ble_exchange_mtu(central);
         }
@@ -672,6 +694,9 @@ void ir_central_process(IrCentral* central) {
            ((int32_t)(furi_get_tick() - central->deadline) >= 0)) {
             if(central->state == IrBleIdle) {
                 ir_ble_start_scan(central);
+            } else if(central->state == IrBleSavingBond) {
+                aci_gap_terminate(central->link, 0x13);
+                ir_ble_enter(central, IrBleDisconnecting, IR_BLE_TIMEOUT_MS);
             } else if(central->state == IrBleScanning) {
                 atomic_store(&central->scanning, false);
                 aci_gap_terminate_gap_proc(GAP_GENERAL_CONNECTION_ESTABLISHMENT_PROC);
@@ -724,6 +749,7 @@ void ir_central_status(const IrCentral* central, char* buffer, size_t size) {
         [IrBleScanning] = "scanning",
         [IrBleConnecting] = "connecting",
         [IrBleSecuring] = "pairing",
+        [IrBleSavingBond] = "saving bond",
         [IrBleExchangeMtu] = "exchanging MTU",
         [IrBleDiscoverService] = "discovering service",
         [IrBleDiscoverChars] = "discovering characteristics",

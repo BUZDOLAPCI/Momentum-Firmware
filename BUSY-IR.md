@@ -57,6 +57,13 @@ padded to 30 bytes with zeroes. Keep this file private. The matching BUSY Bar
 firmware must expose the authenticated IR endpoints and reserve its HM-10 BLE
 channel. Allow the Bar to pair with the Flipper and leave Bluetooth enabled.
 
+The Bar cannot enter a passkey. For the first bond the Flipper temporarily
+stops accepting incoming connections and pairs with the configured Bar
+using Bluetooth Just Works. It then disconnects, restores the peripheral
+profile and reconnects using the saved bond. Keep the PC disconnected during
+initial pairing. Subsequent boots reuse the bond. The shared link key
+authenticates bridge messages independently of Bluetooth.
+
 Commands select a saved remote under `/ext/infrared/` by basename and an exact
 button name. Use the bridge's check operation to validate the signal without
 transmitting. The service runs when the Flipper boots normally, and retries

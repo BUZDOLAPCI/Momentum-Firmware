@@ -42,6 +42,7 @@ typedef struct {
     FuriThread* thread;
     FuriMessageQueue* command_queue;
     bool enable_adv;
+    bool central_pairing;
     bool is_secure;
     uint8_t negotiation_round;
 } Gap;
@@ -229,6 +230,10 @@ BleEventFlowStatus ble_event_app_notification(void* pckt) {
             if(event->Status || event->Role != 1) {
                 break;
             }
+            if(gap->central_pairing) {
+                aci_gap_terminate(event->Connection_Handle, 0x13);
+                break;
+            }
             if(meta_evt->subevent == HCI_LE_ENHANCED_CONNECTION_COMPLETE_SUBEVT_CODE) {
                 const hci_le_enhanced_connection_complete_event_rp0* enhanced =
                     (const hci_le_enhanced_connection_complete_event_rp0*)meta_evt->data;
@@ -382,6 +387,58 @@ static void set_manufacturer_data(uint8_t* mfg_data, uint8_t mfg_data_len) {
     gap->service.mfg_data_len += mfg_data_len;
 }
 
+static tBleStatus gap_configure_auth(const Gap* profile, bool central) {
+    const GapPairing method = profile->config->pairing_method;
+    const bool unauthenticated = central || method == GapPairingNone;
+    const bool display_only = method == GapPairingPinCodeShow;
+    const uint8_t io = central ? IO_CAP_NO_INPUT_NO_OUTPUT :
+                       display_only ? IO_CAP_DISPLAY_ONLY :
+                                      IO_CAP_DISPLAY_YES_NO;
+    const tBleStatus status = aci_gap_set_io_capability(io);
+    if(status) return status;
+    return aci_gap_set_authentication_requirement(
+        central ? BONDING : profile->config->bonding_mode,
+        unauthenticated ? MITM_PROTECTION_NOT_REQUIRED : MITM_PROTECTION_REQUIRED,
+        CFG_SC_SUPPORT,
+        !central && !display_only,
+        central ? CFG_ENCRYPTION_KEY_SIZE_MAX : CFG_ENCRYPTION_KEY_SIZE_MIN,
+        CFG_ENCRYPTION_KEY_SIZE_MAX,
+        !central && method == GapPairingNone ? USE_FIXED_PIN_FOR_PAIRING_ALLOWED :
+                                               USE_FIXED_PIN_FOR_PAIRING_FORBIDDEN,
+        0,
+        CFG_IDENTITY_ADDRESS);
+}
+
+uint8_t gap_central_pairing(bool enabled) {
+    // STM32WB security parameters are controller-wide and must be set while
+    // disconnected. Do not admit a peripheral client under the Bar policy.
+    furi_check(furi_mutex_acquire(gap->state_mutex, FuriWaitForever) == FuriStatusOk);
+    tBleStatus status = BLE_STATUS_SUCCESS;
+    if(enabled && !gap->central_pairing) {
+        if(gap->state == GapStateConnected || gap->state == GapStateStartingAdv) {
+            status = BLE_STATUS_BUSY;
+        } else if(gap->state != GapStateIdle) {
+            status = aci_gap_set_non_discoverable();
+            if(!status) furi_timer_stop(gap->advertise_timer);
+        }
+        if(!status) {
+            gap->central_pairing = true;
+            status = gap_configure_auth(gap, true);
+        }
+    } else if(!enabled && gap->central_pairing) {
+        status = gap_configure_auth(gap, false);
+        if(!status) {
+            gap->central_pairing = false;
+            if(gap->enable_adv && gap->state != GapStateIdle) {
+                gap->state = GapStateIdle;
+                gap_advertise_start(GapStateAdvFast);
+            }
+        }
+    }
+    furi_check(furi_mutex_release(gap->state_mutex) == FuriStatusOk);
+    return status;
+}
+
 static void gap_init_svc(Gap* gap, const GapRootSecurityKeys* root_keys) {
     furi_check(root_keys);
 
@@ -445,39 +502,13 @@ static void gap_init_svc(Gap* gap, const GapRootSecurityKeys* root_keys) {
     }
     // Set default PHY
     hci_le_set_default_phy(ALL_PHYS_PREFERENCE, TX_2M_PREFERRED, RX_2M_PREFERRED);
-    // Set I/O capability
-    uint8_t auth_req_mitm_mode = MITM_PROTECTION_REQUIRED;
-    uint8_t auth_req_use_fixed_pin = USE_FIXED_PIN_FOR_PAIRING_FORBIDDEN;
-    bool keypress_supported = false;
-    if(gap->config->pairing_method == GapPairingPinCodeShow) {
-        aci_gap_set_io_capability(IO_CAP_DISPLAY_ONLY);
-    } else if(gap->config->pairing_method == GapPairingPinCodeVerifyYesNo) {
-        aci_gap_set_io_capability(IO_CAP_DISPLAY_YES_NO);
-        keypress_supported = true;
-    } else if(gap->config->pairing_method == GapPairingNone) {
-        // "Just works" pairing method (iOS accepts it, it seems Android and Linux don't)
-        auth_req_mitm_mode = MITM_PROTECTION_NOT_REQUIRED;
-        auth_req_use_fixed_pin = USE_FIXED_PIN_FOR_PAIRING_ALLOWED;
-        // If "just works" isn't supported, we want the numeric comparaison method
-        aci_gap_set_io_capability(IO_CAP_DISPLAY_YES_NO);
-        keypress_supported = true;
-    }
-    // Setup  authentication
-    aci_gap_set_authentication_requirement(
-        gap->config->bonding_mode,
-        auth_req_mitm_mode,
-        CFG_SC_SUPPORT,
-        keypress_supported,
-        CFG_ENCRYPTION_KEY_SIZE_MIN,
-        CFG_ENCRYPTION_KEY_SIZE_MAX,
-        auth_req_use_fixed_pin,
-        0,
-        CFG_IDENTITY_ADDRESS);
+    gap_configure_auth(gap, false);
     // Configure whitelist
     aci_gap_configure_whitelist();
 }
 
 static void gap_advertise_start(GapState new_state) {
+    if(gap->central_pairing) return;
     tBleStatus status;
     uint16_t min_interval;
     uint16_t max_interval;
@@ -600,6 +631,7 @@ bool gap_init(
 
     gap = malloc(sizeof(Gap));
     gap->config = config;
+    gap->central_pairing = false;
     // Create advertising timer
     gap->advertise_timer = furi_timer_alloc(gap_advetise_timer_callback, FuriTimerTypeOnce, NULL);
     // Initialization of GATT & GAP layer
