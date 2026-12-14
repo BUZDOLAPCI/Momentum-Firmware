@@ -92,3 +92,11 @@ control. A key holder can replace apps and firmware. Treat the key and any
 backups as private and install only trusted files. Use the matching management
 client to validate the compact stage 01 archive before any remote update.
 Keep USB recovery available for changes to firmware.
+
+For interrupted firmware uploads only, the first chunk of a new RPC write
+stream may set the file size field to the existing byte count. The client
+compares the hash of the partial file with the same prefix of the verified
+archive member first. The Flipper accepts a nonzero offset only on a temporary
+stage file in the corresponding update directory, opens the file without
+truncating it, and requires an exact length match before appending. Other RPC
+owners retain the usual write behavior.

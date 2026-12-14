@@ -13,6 +13,7 @@
 #include <pb_decode.h>
 #include <storage.pb.h>
 #include <flipper.pb.h>
+#include <string.h>
 
 #define TAG "RpcStorage"
 
@@ -408,6 +409,19 @@ static void rpc_system_storage_read_process(const PB_Main* request, void* contex
     storage_file_free(file);
 }
 
+static bool rpc_system_storage_is_busybar_stage_path(const char* path) {
+    static const char prefix[] = "/ext/update/busybar-";
+    static const char separator[] = "/.busybar-stage-";
+    static const char hex[] = "0123456789abcdefABCDEF";
+    if(strncmp(path, prefix, sizeof(prefix) - 1)) return false;
+    path += sizeof(prefix) - 1;
+    if(strspn(path, hex) != 16) return false;
+    path += 16;
+    if(strncmp(path, separator, sizeof(separator) - 1)) return false;
+    path += sizeof(separator) - 1;
+    return strspn(path, hex) == 16 && !strcmp(path + 16, ".tmp");
+}
+
 static void rpc_system_storage_write_process(const PB_Main* request, void* context) {
     furi_assert(request);
     furi_assert(context);
@@ -435,12 +449,32 @@ static void rpc_system_storage_write_process(const PB_Main* request, void* conte
     }
 
     if(rpc_storage->state != RpcStorageStateWriting) {
+        const PB_Storage_WriteRequest* write_request = &request->content.storage_write_request;
+        const char* path = write_request->path;
+        uint32_t offset = 0;
+        if(rpc_session_get_owner(session) == RpcOwnerBusyBar && write_request->has_file) {
+            offset = write_request->file.size;
+        }
+        if(offset && !rpc_system_storage_is_busybar_stage_path(path)) {
+            rpc_send_and_release_empty(
+                session, request->command_id, PB_CommandStatus_ERROR_STORAGE_INVALID_NAME);
+            return;
+        }
+
         rpc_storage->file = storage_file_alloc(rpc_storage->api);
         rpc_storage->current_command_id = request->command_id;
         rpc_storage->state = RpcStorageStateWriting;
-        const char* path = request->content.storage_write_request.path;
-        fs_operation_success =
-            storage_file_open(rpc_storage->file, path, FSAM_WRITE, FSOM_CREATE_ALWAYS);
+        fs_operation_success = storage_file_open(
+            rpc_storage->file, path, FSAM_WRITE, offset ? FSOM_OPEN_EXISTING : FSOM_CREATE_ALWAYS);
+        if(fs_operation_success && offset) {
+            if(storage_file_size(rpc_storage->file) != offset) {
+                rpc_system_storage_reset_state(rpc_storage, session, false);
+                rpc_send_and_release_empty(
+                    session, request->command_id, PB_CommandStatus_ERROR_STORAGE_INVALID_PARAMETER);
+                return;
+            }
+            fs_operation_success = storage_file_seek(rpc_storage->file, offset, true);
+        }
     }
 
     File* file = rpc_storage->file;
