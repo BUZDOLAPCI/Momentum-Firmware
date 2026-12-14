@@ -4,8 +4,14 @@ This branch adds a headless infrared service for a Flipper Zero with the
 mntm-012 SD card resources. It uses ST Full BLE 1.20.0 for the central role,
 and keeps Momentum's existing peripheral profile for desktop connections.
 The main build uses size optimization, selective link-time optimization and
-omits debug and trace log messages to fit the 1 MiB target. Application data
-and the matching SD card resources stay in place.
+omits debug and trace logs plus informational logs in static libraries to fit
+the 1 MiB target. Application data and the matching SD card resources stay
+in place.
+
+**Do not install an older combined update.** A stock mntm-012 image extends
+into the space the Full radio stack needs. The on-device updater changes the
+radio first and reboots into the old application between stages. That can
+prevent the device from booting. Build both stages from the current revision.
 
 ## Build and test
 
@@ -13,15 +19,34 @@ Use the repository's normal build prerequisites. From this checkout run
 
 ```sh
 ./scripts/build-busy-ir.sh
-(cd dist && sha256sum -c flipper-z-f7-update-busybar-ir.tgz.sha256)
+(cd dist && sha256sum -c *busybar*01*.tgz.sha256 *busybar*02*.tgz.sha256)
 cc -std=c17 -Wall -Wextra -Werror -Iapplications/services/ir_bridge \
   scripts/tests/ir_receiver.c -o build/ir-receiver-test
 build/ir-receiver-test
 ```
 
-This creates a firmware and radio update for the F7 with no replacement SD
-assets. Back up the device and keep the original mntm-012 archive for recovery.
-Use the archive in `dist/` with qFlipper or use the on-device updater.
+The build checks the F7 application and RAM updater vector tables, the
+application marker and the flash boundary. It packages two separate updates
+without replacing SD resources. Back up the device
+and keep the stock mntm-012 archive for recovery.
+
+1. Install stage 01 on the F7 with the existing Light radio and wait for the
+   Flipper to return to the desktop. Confirm the new compact firmware is
+   running before continuing. On a configured device, look for a fresh
+   `/ext/apps_data/busy_ir/status.txt` with `BLE central: stack unavailable`.
+2. Install stage 02 only after that successful boot. It installs the Full BLE
+   radio. The updater checks the compact build marker and its end address
+   before changing the radio. Wait for all restarts to complete.
+
+If the device already runs Full BLE 1.20.0, use only stage 01 when updating
+the application. A new stage 02 package will refuse a stock main image.
+The marker check cannot confirm a successful boot, so still check the device
+after stage 01.
+
+A failed transition can require [USB DFU recovery](https://docs.flipper.net/zero/basics/firmware-update/firmware-recovery).
+A stock mntm-012 main image will not fit alongside the Full radio. For rollback
+use the original Momentum update with its Light radio from a working compact
+build. Remove any obsolete combined update packages before trying again.
 
 ## Provision
 

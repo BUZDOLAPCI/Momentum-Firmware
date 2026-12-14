@@ -8,6 +8,7 @@
 
 #include <update_util/update_manifest.h>
 #include <update_util/update_operation.h>
+#include <update_util/dfu_headers.h>
 #include <toolbox/path.h>
 #include <toolbox/crc32_calc.h>
 
@@ -180,6 +181,32 @@ static UpdateManifest* flipper_update_process_manifest(const FuriString* manifes
     return manifest;
 }
 
+// A DFU recovery may resume an interrupted OTA from the SD card. Refuse
+// a broken F7 vector table before the RAM updater can install that image.
+static bool flipper_update_check_vectors(const FuriString* work_dir, UpdateManifest* manifest) {
+    if(furi_string_empty(manifest->firmware_dfu_image)) return true;
+
+    FuriString* path = furi_string_alloc_set(work_dir);
+    path_append(path, furi_string_get_cstr(manifest->firmware_dfu_image));
+    FIL* file = malloc(sizeof(FIL));
+    bool ok = false;
+    if(f_open(file, furi_string_get_cstr(path), FA_OPEN_EXISTING | FA_READ) == FR_OK) {
+        uint32_t words[4] = {0};
+        uint16_t count = 0;
+        // Single-target F7 DFU. Element address, size, initial MSP and reset vector.
+        if(f_lseek(file, sizeof(DfuPrefix) + sizeof(TargetPrefix)) == FR_OK &&
+           f_read(file, words, sizeof(words), &count) == FR_OK && count == sizeof(words)) {
+            ok = words[0] == FLASH_BASE && words[1] <= 1024u * 1024u &&
+                 words[2] == SRAM1_BASE + 192u * 1024u && (words[3] & 1u) &&
+                 words[3] >= FLASH_BASE + 79u * 4u && words[3] < FLASH_BASE + words[1];
+        }
+        f_close(file);
+    }
+    free(file);
+    furi_string_free(path);
+    return ok;
+}
+
 void flipper_boot_update_exec(void) {
     if(!flipper_update_init()) {
         return;
@@ -199,7 +226,8 @@ void flipper_boot_update_exec(void) {
         }
 
         path_extract_dirname(furi_string_get_cstr(manifest_path), work_dir);
-        if(!flipper_update_load_stage(work_dir, manifest)) {
+        if(!flipper_update_check_vectors(work_dir, manifest) ||
+           !flipper_update_load_stage(work_dir, manifest)) {
             update_manifest_free(manifest);
         }
     } while(false);

@@ -89,6 +89,12 @@ static const struct {
     },
 #else
     {
+        .stage = UpdateTaskStageReadManifest,
+        .percent_min = 100,
+        .percent_max = 100,
+        .descr = "Install BUSY IR stage 01 first",
+    },
+    {
         .stage = UpdateTaskStageRadioImageValidate,
         .percent_min = 0,
         .percent_max = 98,

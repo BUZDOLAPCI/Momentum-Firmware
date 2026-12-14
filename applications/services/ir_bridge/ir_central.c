@@ -66,6 +66,7 @@ struct IrCentral {
     char name[30];
     uint8_t name_size;
     uint8_t identity[6];
+    _Atomic uint32_t reports;
     _Atomic bool scanning;
     _Atomic bool overflow;
     _Atomic uint16_t event_link;
@@ -169,7 +170,7 @@ static bool ir_ble_advert_has_target(
         size -= length + 1;
     }
     if(report[1] == 0 || report[1] == 2) {
-        return identity_matches && (name_matches || report[1] == 2);
+        return identity_matches && (name_matches || service_matches || report[1] == 2);
     }
     // A bonded BUSY Bar advertises under a resolvable private address with
     // service 0x308A and omits the name. The owner thread verifies its IRK.
@@ -179,6 +180,7 @@ static bool ir_ble_advert_has_target(
 static void ir_ble_report(IrCentral* central, const uint8_t* data, size_t size) {
     if(!size || !atomic_load(&central->scanning)) return;
     uint8_t report_count = data[0];
+    atomic_fetch_add(&central->reports, report_count);
     ++data;
     --size;
 
@@ -305,10 +307,10 @@ static void ir_ble_fail(IrCentral* central, const char* reason, uint8_t status) 
     FURI_LOG_W(TAG, "%s (state %u, status 0x%02x)", reason, central->state, status);
     if(central->state == IrBleScanning) {
         atomic_store(&central->scanning, false);
-        hci_le_set_scan_enable(0, 0);
+        aci_gap_terminate_gap_proc(GAP_GENERAL_CONNECTION_ESTABLISHMENT_PROC);
     }
     if(central->state == IrBleConnecting) {
-        hci_le_create_connection_cancel();
+        aci_gap_terminate_gap_proc(GAP_DIRECT_CONNECTION_ESTABLISHMENT_PROC);
         // Keep accepting a connection completion racing with the cancel.
         ir_ble_enter(central, IrBleDisconnecting, IR_BLE_RETRY_MS);
     } else if(central->link != IR_BLE_NO_LINK && central->state != IrBleDisconnecting) {
@@ -333,50 +335,43 @@ static void ir_ble_start_scan(IrCentral* central) {
         central->privacy_ready = true;
     }
 
-    const tBleStatus parameters =
-        hci_le_set_scan_parameters(1, IR_BLE_SCAN_INTERVAL, IR_BLE_SCAN_WINDOW, 2, 0);
-    if(parameters) {
-        ir_ble_fail(central, "Set scan parameters", parameters);
-        return;
-    }
+    // The WB55 Full host owns scanning. GAP transfers its active scan to
+    // ACI_GAP_CREATE_CONNECTION when the configured peer is selected.
     atomic_store(&central->scanning, true);
     ir_ble_enter(central, IrBleScanning, IR_BLE_TIMEOUT_MS);
-    const tBleStatus start = hci_le_set_scan_enable(1, 1);
+    const tBleStatus start = aci_gap_start_general_connection_establish_proc(
+        1, IR_BLE_SCAN_INTERVAL, IR_BLE_SCAN_WINDOW, 2, 0, 1);
     if(start) ir_ble_fail(central, "Start scan", start);
 }
 
 static void ir_ble_connect(IrCentral* central, const uint8_t* address) {
-    uint8_t type = address[0];
-    address++;
-    if(type == 1) {
+    if(address[0] == 1) {
         uint8_t resolved[6];
-        if(aci_gap_resolve_private_addr(address, resolved) ||
+        if(aci_gap_resolve_private_addr(address + 1, resolved) ||
            memcmp(resolved, central->identity, sizeof(resolved))) {
             return;
         }
-        type = 2;
-        address = central->identity;
     }
 
     atomic_store(&central->scanning, false);
-    tBleStatus status = hci_le_set_scan_enable(0, 0);
-    if(!status) {
+    // ACI takes the public identity (type 0), even for a resolved RPA.
+    const tBleStatus status = aci_gap_create_connection(
+        IR_BLE_SCAN_INTERVAL,
+        IR_BLE_SCAN_WINDOW,
+        0,
+        central->identity,
+        2,
+        IR_BLE_CONNECT_INTERVAL_MIN,
+        IR_BLE_CONNECT_INTERVAL_MAX,
+        0,
+        400,
+        0,
+        0);
+    if(status) {
+        ir_ble_fail(central, "Connect", status);
+    } else {
         ir_ble_enter(central, IrBleConnecting, IR_BLE_TIMEOUT_MS);
-        status = hci_le_create_connection(
-            IR_BLE_SCAN_INTERVAL,
-            IR_BLE_SCAN_WINDOW,
-            0,
-            type,
-            address,
-            2,
-            IR_BLE_CONNECT_INTERVAL_MIN,
-            IR_BLE_CONNECT_INTERVAL_MAX,
-            0,
-            400,
-            0,
-            0);
     }
-    if(status) ir_ble_fail(central, "Connect", status);
 }
 
 static void ir_ble_connected(IrCentral* central, const uint8_t* data) {
@@ -631,6 +626,7 @@ IrCentral* ir_central_alloc(
     }
     snprintf(central->name, sizeof(central->name), "%s", bar_name);
     central->name_size = strlen(central->name);
+    atomic_init(&central->reports, 0);
     atomic_init(&central->scanning, false);
     atomic_init(&central->overflow, false);
     atomic_init(&central->event_link, IR_BLE_NO_LINK);
@@ -678,7 +674,7 @@ void ir_central_process(IrCentral* central) {
                 ir_ble_start_scan(central);
             } else if(central->state == IrBleScanning) {
                 atomic_store(&central->scanning, false);
-                hci_le_set_scan_enable(0, 0);
+                aci_gap_terminate_gap_proc(GAP_GENERAL_CONNECTION_ESTABLISHMENT_PROC);
                 ir_ble_reset(central);
             } else {
                 ir_ble_fail(central, "BLE operation timed out", 0);
@@ -740,10 +736,11 @@ void ir_central_status(const IrCentral* central, char* buffer, size_t size) {
     snprintf(
         buffer,
         size,
-        "BLE central: %s\nATT MTU: %u\nConnections: %lu\nReceived: %lu\nWrites: %lu\n"
+        "BLE central: %s\nATT MTU: %u\nReports: %lu\nConnections: %lu\nReceived: %lu\nWrites: %lu\n"
         "Last failure: %s (%s, 0x%02x)\nPairing failure reason: 0x%02x\n",
         central->generation ? names[central->state] : "stack unavailable",
         central->mtu,
+        (unsigned long)atomic_load(&central->reports),
         (unsigned long)central->connections,
         (unsigned long)central->received,
         (unsigned long)central->written,

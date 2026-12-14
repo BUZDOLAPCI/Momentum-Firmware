@@ -90,6 +90,7 @@ if env["IS_BASE_FIRMWARE"]:
         options["CCFLAGS"] = [
             "-Oz" if flag == "-Os" else flag for flag in options["CCFLAGS"]
         ]
+        options["CPPDEFINES"].append("FURI_TRIM_LIBRARY_INFO_LOGS")
     env.Append(
         CCFLAGS=["-flto=auto", "-ffat-lto-objects"],
         CPPDEFINES=["FURI_TRIM_VERBOSE_LOGS"],

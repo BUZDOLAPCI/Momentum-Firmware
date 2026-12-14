@@ -13,9 +13,16 @@ libenv.Append(
 libenv.ApplyLibFlags()
 
 
-lib = libenv.StaticLibrary(
-    "${FW_LIB_NAME}",
-    env.get("TARGET_CFG").gatherSources(),
-)
+sources = env["TARGET_CFG"].gatherSources()
+if env["IS_BASE_FIRMWARE"]:
+    # The vector table is read by the MCU, outside the C call graph.
+    startup = [source for source in sources if source.endswith("stm32wb55_startup.c")]
+    if startup:
+        sources = [source for source in sources if source not in startup]
+        sources.extend(
+            libenv.Object(startup, CCFLAGS=[*libenv["CCFLAGS"], "-Os", "-fno-lto"])
+        )
+
+lib = libenv.StaticLibrary("${FW_LIB_NAME}", sources)
 libenv.Install("${LIB_DIST_DIR}", lib)
 Return("lib")

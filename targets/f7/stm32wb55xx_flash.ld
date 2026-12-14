@@ -20,6 +20,20 @@ SECTIONS {
         . = ALIGN(4);
     } >FLASH
 
+    ASSERT(SIZEOF(.isr_vector) == 79 * 4, "Missing or incomplete STM32WB55 vector table")
+
+    /* The RAM updater reads this marker before changing the radio to Full BLE.
+     * Keep its layout in sync with update_task_check_full_ble_app(). */
+    .busybar_ir_app : {
+        LONG(0x59535542) /* "BUSY" */
+        LONG(0x5241422D) /* "-BAR" */
+        LONG(0x2D52492D) /* "-IR-" */
+        LONG(0x31305041) /* "AP01" */
+        LONG(__free_flash_start__)
+    } >FLASH
+    ASSERT(ADDR(.busybar_ir_app) == ORIGIN(FLASH) + 79 * 4, "Invalid BUSY IR marker address")
+    ASSERT(__free_flash_start__ <= 0x080CE000, "Main firmware overlaps the Full BLE radio")
+
     /* The program code and other data goes into FLASH */
     .text : {
         . = ALIGN(4);
