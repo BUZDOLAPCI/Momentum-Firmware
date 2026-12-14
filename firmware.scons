@@ -221,7 +221,10 @@ if advanced_faps := list(
     )
 
 if env["IS_BASE_FIRMWARE"]:
-    fwenv.Append(CCFLAGS=["-Oz"], LINKFLAGS=["-Oz", "-flto=auto", "-ffunction-sections"])
+    fwenv.Append(
+        CCFLAGS=["-Oz"],
+        LINKFLAGS=["-Oz", "-flto=auto", "-ffunction-sections", "-Wl,--sort-section=alignment"],
+    )
     # The generated startup declarations use the legacy callback ABI.
     apps_c = fwenv.Object(apps_c, CCFLAGS=[*fwenv["CCFLAGS"], "-fno-lto"])
 

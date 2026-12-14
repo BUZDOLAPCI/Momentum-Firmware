@@ -140,6 +140,8 @@ def verify_vectors(binary, vector_symbols, load_address, label):
     print(f"Verified all 79 STM32WB55 vector slots in {label}")
 
 verify_vectors(payload, symbols, base, "stage 01 main firmware")
+if b"apps_data/busy_ir/management.key" not in payload:
+    raise SystemExit("Missing BUSY Bar management service")
 if (payload[316:332] != b"BUSY-BAR-IR-AP01"
         or int.from_bytes(payload[332:336], "little") != base + length):
     raise SystemExit("Incorrect stage 01 marker or application end address")

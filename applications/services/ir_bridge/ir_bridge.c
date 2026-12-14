@@ -1,6 +1,7 @@
 // SPDX-License-Identifier: GPL-3.0-or-later
 #include "ir_central.h"
 #include "ir_local.h"
+#include "ir_management.h"
 #include "ir_receive.h"
 #include "ir_status.h"
 #include <furi.h>
@@ -21,6 +22,7 @@ _Static_assert(sizeof(IrConfig) == 52, "invalid config layout");
 typedef struct {
     IrConfig config;
     IrReceiver receiver;
+    IrManagement* management;
 } IrBridge;
 
 static bool ir_load(IrConfig* config) {
@@ -37,6 +39,10 @@ static bool ir_load(IrConfig* config) {
 
 static void ir_receive(void* context, const uint8_t* bytes, size_t size) {
     IrBridge* bridge = context;
+    if(size > sizeof(IrFrame)) {
+        ir_management_accept(bridge->management, bytes, size);
+        return;
+    }
     ir_receiver_accept(
         &bridge->receiver, &bridge->config.key, bytes, size, furi_get_tick(), ir_local_send);
 }
@@ -70,6 +76,7 @@ int32_t ir_bridge_srv(void* context) {
         FURI_LOG_E("BusyIR", "BLE central unavailable");
         furi_thread_suspend(furi_thread_get_current_id());
     }
+    bridge.management = ir_management_alloc();
     IrStatusLogger logger = {0};
     for(;;) {
         ir_central_process(central);
@@ -80,6 +87,7 @@ int32_t ir_bridge_srv(void* context) {
         } else if(ir_receiver_heartbeat_due(&bridge.receiver, now)) {
             ir_heartbeat(&bridge, central, now);
         }
+        ir_management_process(bridge.management, central, now);
         furi_delay_ms(25);
     }
 }

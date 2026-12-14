@@ -70,3 +70,25 @@ transmitting. The service runs when the Flipper boots normally, and retries
 lost connections. Keep it powered for unattended use. A limited diagnostic
 snapshot appears in `/ext/apps_data/busy_ir/status.txt`. Remove `link.bin` and
 restart the Flipper to disable automatic connections.
+
+## Optional management over the Bar
+
+The IR service can also relay a limited set of Flipper RPC calls. It requires a
+separate random 32-byte key in `/ext/apps_data/busy_ir/management.key` and the
+same private file on the management computer. Provision this key over USB.
+Leave it off the Bar and out of Home Assistant. Remove it from the Flipper and
+restart to disable management without changing IR.
+
+The relay uses AES-256-GCM in both directions. The Flipper advertises a fresh
+challenge at session start. Requests carry that challenge and a sequence
+number. Replies are bound to an individual request nonce. The service caches
+the last reply for retries. Sessions expire after 40 seconds without activity.
+
+The RPC owner follows Momentum's Bluetooth lock policy and accepts only device
+information, power, ping, protocol version, selected external SD operations,
+update preparation and normal or update reboots. It denies internal storage,
+the bridge configuration directory, recursive deletion, DFU, and application
+control. A key holder can replace apps and firmware. Treat the key and any
+backups as private and install only trusted files. Use the matching management
+client to validate the compact stage 01 archive before any remote update.
+Keep USB recovery available for changes to firmware.

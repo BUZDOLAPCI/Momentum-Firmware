@@ -36,6 +36,7 @@ typedef enum {
     RpcOwnerBle,
     RpcOwnerUsb,
     RpcOwnerUart,
+    RpcOwnerBusyBar,
     RpcOwnerCount,
 } RpcOwner;
 

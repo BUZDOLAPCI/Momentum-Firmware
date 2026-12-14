@@ -14,6 +14,8 @@
 #include <cli/cli_main_commands.h>
 #include <stdint.h>
 #include <stdio.h>
+#include <string.h>
+#include <strings.h>
 #include <m-dict.h>
 #include <momentum/momentum.h>
 
@@ -33,17 +35,19 @@ DICT_DEF2(RpcHandlerDict, pb_size_t, M_DEFAULT_OPLIST, RpcHandler, M_POD_OPLIST)
 typedef struct {
     RpcSystemAlloc alloc;
     RpcSystemFree free;
-    void* context;
+    bool allow_busybar;
 } RpcSystemCallbacks;
 
 static RpcSystemCallbacks rpc_systems[] = {
     {
         .alloc = rpc_system_system_alloc,
         .free = NULL,
+        .allow_busybar = true,
     },
     {
         .alloc = rpc_system_storage_alloc,
         .free = rpc_system_storage_free,
+        .allow_busybar = true,
     },
     {
         .alloc = rpc_system_app_alloc,
@@ -96,6 +100,128 @@ struct Rpc {
 RpcOwner rpc_session_get_owner(RpcSession* session) {
     furi_check(session);
     return session->owner;
+}
+
+static bool rpc_owner_is_pin_locked(RpcOwner owner) {
+    if(!furi_hal_rtc_is_flag_set(FuriHalRtcFlagLock)) return false;
+    if(owner == RpcOwnerUsb) return !momentum_settings.allow_locked_rpc_usb;
+    return (owner == RpcOwnerBle || owner == RpcOwnerBusyBar) &&
+           !momentum_settings.allow_locked_rpc_ble;
+}
+
+static bool rpc_busybar_allows_tag(pb_size_t tag) {
+    switch(tag) {
+    case PB_Main_system_device_info_request_tag:
+    case PB_Main_system_power_info_request_tag:
+    case PB_Main_system_protobuf_version_request_tag:
+    case PB_Main_system_ping_request_tag:
+    case PB_Main_system_update_request_tag:
+    case PB_Main_system_reboot_request_tag:
+    case PB_Main_storage_list_request_tag:
+    case PB_Main_storage_info_request_tag:
+    case PB_Main_storage_stat_request_tag:
+    case PB_Main_storage_read_request_tag:
+    case PB_Main_storage_write_request_tag:
+    case PB_Main_storage_md5sum_request_tag:
+    case PB_Main_storage_mkdir_request_tag:
+    case PB_Main_storage_rename_request_tag:
+    case PB_Main_storage_delete_request_tag:
+        return true;
+    default:
+        return false;
+    }
+}
+
+static bool rpc_busybar_storage_path_allowed(const char* path, bool rename) {
+    if(!path || strncmp(path, "/ext", 4) || (path[4] && path[4] != '/')) return false;
+
+    const char* component = path + (path[4] ? 5 : 4);
+    if(!*component) return !rename;
+
+    bool apps_data = false;
+    for(size_t depth = 0; *component; depth++) {
+        const size_t length = strcspn(component, "/");
+        const char* end = component + length;
+        if(!length || *component == ' ' || end[-1] == ' ' || end[-1] == '.') return false;
+
+        // Exclude FAT's alternate separators, name padding and short-name aliases.
+        for(const char* cursor = component; cursor < end; cursor++) {
+            const unsigned char ch = *cursor;
+            if(ch < 0x20 || ch > 0x7e || strchr("\\:*?\"<>|~", ch)) return false;
+        }
+
+        if(depth == 0) {
+            if(length >= 4 && !strncasecmp(component, ".int", 4)) return false;
+            apps_data = length == 9 && !strncasecmp(component, "apps_data", 9);
+            if(rename && apps_data && (!*end || !end[1])) return false;
+        } else if(depth == 1 && apps_data && length == 7 &&
+                  !strncasecmp(component, "busy_ir", 7)) {
+            return false;
+        }
+
+        if(!*end) break;
+        component = end + 1;
+    }
+    return true;
+}
+
+static bool rpc_busybar_request_paths_allowed(const PB_Main* request) {
+    const char* path;
+    switch(request->which_content) {
+    case PB_Main_system_update_request_tag:
+        path = request->content.system_update_request.update_manifest;
+        break;
+    case PB_Main_storage_list_request_tag:
+        path = request->content.storage_list_request.path;
+        break;
+    case PB_Main_storage_info_request_tag:
+        path = request->content.storage_info_request.path;
+        break;
+    case PB_Main_storage_stat_request_tag:
+        path = request->content.storage_stat_request.path;
+        break;
+    case PB_Main_storage_read_request_tag:
+        path = request->content.storage_read_request.path;
+        break;
+    case PB_Main_storage_write_request_tag:
+        path = request->content.storage_write_request.path;
+        break;
+    case PB_Main_storage_md5sum_request_tag:
+        path = request->content.storage_md5sum_request.path;
+        break;
+    case PB_Main_storage_mkdir_request_tag:
+        path = request->content.storage_mkdir_request.path;
+        break;
+    case PB_Main_storage_delete_request_tag:
+        path = request->content.storage_delete_request.path;
+        break;
+    case PB_Main_storage_rename_request_tag:
+        return rpc_busybar_storage_path_allowed(
+                   request->content.storage_rename_request.old_path, true) &&
+               rpc_busybar_storage_path_allowed(
+                   request->content.storage_rename_request.new_path, true);
+    default:
+        return true;
+    }
+    return rpc_busybar_storage_path_allowed(path, false);
+}
+
+static PB_CommandStatus rpc_check_request(RpcOwner owner, const PB_Main* request) {
+    if(owner != RpcOwnerBusyBar) return PB_CommandStatus_OK;
+    if(rpc_owner_is_pin_locked(owner)) return PB_CommandStatus_ERROR_BUSY;
+    if(request->which_content == PB_Main_system_reboot_request_tag) {
+        const int mode = request->content.system_reboot_request.mode;
+        if(mode != PB_System_RebootRequest_RebootMode_OS &&
+           mode != PB_System_RebootRequest_RebootMode_UPDATE) {
+            return PB_CommandStatus_ERROR_INVALID_PARAMETERS;
+        }
+    }
+    if(request->which_content == PB_Main_storage_delete_request_tag &&
+       request->content.storage_delete_request.recursive) {
+        return PB_CommandStatus_ERROR_INVALID_PARAMETERS;
+    }
+    if(!rpc_busybar_request_paths_allowed(request)) return PB_CommandStatus_ERROR_STORAGE_DENIED;
+    return PB_CommandStatus_OK;
 }
 
 static void rpc_close_session_process(const PB_Main* request, void* context) {
@@ -281,7 +407,13 @@ static int32_t rpc_session_worker(void* context) {
 
             if(handler && handler->message_handler) {
                 furi_check(furi_mutex_acquire(rpc->busy_mutex, FuriWaitForever) == FuriStatusOk);
-                handler->message_handler(session->decoded_message, handler->context);
+                const PB_Main* request = session->decoded_message;
+                const PB_CommandStatus status = rpc_check_request(session->owner, request);
+                if(status == PB_CommandStatus_OK) {
+                    handler->message_handler(request, handler->context);
+                } else {
+                    rpc_send_and_release_empty(session, request->command_id, status);
+                }
                 furi_check(furi_mutex_release(rpc->busy_mutex) == FuriStatusOk);
             } else if(session->decoded_message->which_content == 0) {
                 /* Receiving zeroes means message is 0-length, which
@@ -356,7 +488,8 @@ static void rpc_session_thread_pending_callback(void* context, uint32_t arg) {
     RpcSession* session = (RpcSession*)context;
 
     for(size_t i = 0; i < COUNT_OF(rpc_systems); ++i) {
-        if(rpc_systems[i].free) {
+        if(rpc_systems[i].free &&
+           (session->owner != RpcOwnerBusyBar || rpc_systems[i].allow_busybar)) {
             (rpc_systems[i].free)(session->system_contexts[i]);
         }
     }
@@ -386,10 +519,7 @@ static void
 }
 
 RpcSession* rpc_session_open(Rpc* rpc, RpcOwner owner) {
-    if(furi_hal_rtc_is_flag_set(FuriHalRtcFlagLock)) {
-        if(owner == RpcOwnerUsb && !momentum_settings.allow_locked_rpc_usb) return NULL;
-        if(owner == RpcOwnerBle && !momentum_settings.allow_locked_rpc_ble) return NULL;
-    }
+    if(rpc_owner_is_pin_locked(owner)) return NULL;
 
     furi_check(rpc);
 
@@ -408,7 +538,9 @@ RpcSession* rpc_session_open(Rpc* rpc, RpcOwner owner) {
 
     session->system_contexts = malloc(COUNT_OF(rpc_systems) * sizeof(void*));
     for(size_t i = 0; i < COUNT_OF(rpc_systems); ++i) {
-        session->system_contexts[i] = rpc_systems[i].alloc(session);
+        if(owner != RpcOwnerBusyBar || rpc_systems[i].allow_busybar) {
+            session->system_contexts[i] = rpc_systems[i].alloc(session);
+        }
     }
 
     RpcHandler rpc_handler = {
@@ -461,6 +593,7 @@ void rpc_on_system_start(void* p) {
 }
 
 void rpc_add_handler(RpcSession* session, pb_size_t message_tag, RpcHandler* handler) {
+    if(session->owner == RpcOwnerBusyBar && !rpc_busybar_allows_tag(message_tag)) return;
     furi_assert(RpcHandlerDict_get(session->handlers, message_tag) == NULL);
 
     RpcHandlerDict_set_at(session->handlers, message_tag, *handler);
